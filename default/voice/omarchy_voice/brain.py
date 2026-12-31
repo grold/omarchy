@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -1670,6 +1671,38 @@ def _claude_has(session_id: str) -> bool:
   return any((Path(home) if home else Path.home() / ".claude").glob(f"projects/*/{session_id}.jsonl"))
 
 
+def _agy_conversation_id(event: dict) -> str:
+  value = event.get("conversation_id") or (event.get("result") or {}).get("conversation_id")
+  return value if isinstance(value, str) and value and not value.startswith("-") else ""
+
+
+def _buffered_agy_conversation_id(proc: subprocess.Popen) -> str:
+  """Read an already-buffered agy init/result event without blocking after the process has exited."""
+  if proc.stdout is None:
+    return ""
+  with suppress(OSError, ValueError, TypeError):
+    fd = proc.stdout.fileno()
+    chunks = bytearray()
+    while select.select([fd], [], [], 0)[0]:
+      data = os.read(fd, 65536)
+      if not data:
+        break
+      chunks.extend(data)
+    for line in chunks.decode("utf-8", errors="ignore").splitlines():
+      with suppress(json.JSONDecodeError):
+        event = json.loads(line)
+        if isinstance(event, dict) and (conversation_id := _agy_conversation_id(event)):
+          return conversation_id
+  return ""
+
+
+def _delete_agy_conversation(conversation_id: str) -> None:
+  """Remove an ephemeral agy conversation so Omi does not clutter `agy --resume`."""
+  if conversation_id and shutil.which("agy"):
+    with suppress(OSError):
+      _launch_detached(["agy", "conversations", "clean", "--yes", "--", conversation_id])
+
+
 @dataclass
 class _AgentProcess:
   """An agent that is running, and what it was told so far."""
@@ -1680,7 +1713,7 @@ class _AgentProcess:
   last: float | None = None  # when the last reply before that was given
   session: dict | None = None  # the saved one it goes on with
   account: str = ""  # the one it was started with
-  thread: str = ""  # what Codex calls the conversation, once it has started
+  thread: str = ""  # what Codex or agy calls the conversation, once it has started
 
   def missed(self, history: list[dict[str, str]]) -> list[dict[str, str]] | None:
     """What was said since without it, or None if this is another conversation."""
@@ -1774,11 +1807,17 @@ class DefaultAgentBrain:
     self._stays_open = False
     self._let_go()
 
+  def _release_agent(self, agent: _AgentProcess) -> None:
+    _end_process_group(agent.proc)
+    if self.agent_id == "agy":
+      conversation_id = agent.thread or _buffered_agy_conversation_id(agent.proc)
+      _delete_agy_conversation(conversation_id)
+
   def _let_go(self, busy: bool = False) -> None:
     with self._kept_lock:
       kept, self._kept = self._kept, None
     if kept is not None and (busy or not kept.busy):
-      _end_process_group(kept.proc)
+      self._release_agent(kept)
 
   def _start_ahead(self) -> None:
     with self._kept_lock:
@@ -1821,7 +1860,7 @@ class DefaultAgentBrain:
         if kept.proc.poll() is None and kept.account == self._account() and kept.missed(history) is not None:
           kept.busy = True
           return kept
-        _end_process_group(kept.proc)
+        self._release_agent(kept)
         self._kept = None
       session = self._session if self._stays_open and free else None
       cmd = self._build_command(session)
@@ -1843,7 +1882,7 @@ class DefaultAgentBrain:
         return
       if kept:
         self._kept = None
-      _end_process_group(agent.proc)  # before another goes on with its session
+      self._release_agent(agent)  # before another goes on with its session
     self._start_ahead()
 
   def _build_command(self, session: dict | None = None) -> list[str] | None:
@@ -2039,6 +2078,8 @@ class DefaultAgentBrain:
             if answer:
               send(answer)
             continue
+          if self.agent_id == "agy" and not agent.thread:
+            agent.thread = _agy_conversation_id(event)
           if self.agent_id == "codex" and "id" in event:
             if event.get("error"):
               break

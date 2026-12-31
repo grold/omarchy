@@ -2533,21 +2533,50 @@ for line in sys.stdin:
     assert call(talk=[]) is None, "a session was used while it was summed up"
     summing_up.unlink()
 
-  # So does agy.
-  agent_command("agy", """exec python3 -c '
+  # So does agy, and closing it cleans up its conversation so it does not clutter `agy --resume`.
+  agy_cleaned = tmp / "agy-cleaned.jsonl"
+  agent_command("agy", f"""exec python3 -c '
 import json, os, sys
+if sys.argv[1:3] == ["conversations", "clean"]:
+  with open({json.dumps(str(agy_cleaned))}, "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+  raise SystemExit(0)
+print(json.dumps({{"event": "init", "conversation_id": f"conv-{{os.getpid()}}"}}), flush=True)
 for line in sys.stdin:
-  for step in ({"step_type": "user_input"}, {"step_type": "agent_response", "text_delta": json.loads(line)["message"]["content"].splitlines()[-1] + str(os.getpid())}):
-    print(json.dumps({"event": "step_update", "step_update": step}))
-  print(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
-  print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "By the way."}}), flush=True)
-'""")
+  for step in ({{"step_type": "user_input"}}, {{"step_type": "agent_response", "text_delta": json.loads(line)["message"]["content"].splitlines()[-1] + str(os.getpid())}}):
+    print(json.dumps({{"event": "step_update", "step_update": step}}))
+  print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS"}}}}))
+  print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "text_delta": "By the way."}}}}), flush=True)
+' "$@" """)
   open_agy = DefaultAgentBrain("agy")
   open_agy.open()
   first = "".join(open_agy.stream_reply("One?", []))
   second = "".join(open_agy.stream_reply("Two?", exchange("One?", first)))
+  used_pid = first.rsplit("One?", 1)[1]
   open_agy.close()
   assert first.startswith("User: One?") and second == first.replace("One?", "Two?"), (first, second)
+  deadline = time.monotonic() + 2.0
+  while time.monotonic() < deadline and not (agy_cleaned.exists() and agy_cleaned.read_text().splitlines()):
+    time.sleep(0.05)
+  assert agy_cleaned.exists() and agy_cleaned.read_text().splitlines(), "agy conversations clean was not called"
+  assert json.loads(agy_cleaned.read_text().splitlines()[0]) == ["conversations", "clean", "--yes", "--", f"conv-{used_pid}"]
+
+  # An unused pre-started agy process also cleans up its buffered init conversation on close.
+  import select as _select
+  unused_agy = DefaultAgentBrain("agy")
+  unused_agy.open()
+  unused_pid = unused_agy._kept.proc.pid
+  deadline = time.monotonic() + 2.0
+  while time.monotonic() < deadline:
+    if unused_agy._kept.proc.stdout and _select.select([unused_agy._kept.proc.stdout.fileno()], [], [], 0)[0]:
+      break
+    time.sleep(0.02)
+  unused_agy.close()
+  deadline = time.monotonic() + 2.0
+  while time.monotonic() < deadline and len(agy_cleaned.read_text().splitlines()) < 2:
+    time.sleep(0.05)
+  cleaned_calls = [json.loads(line) for line in agy_cleaned.read_text().splitlines()]
+  assert ["conversations", "clean", "--yes", "--", f"conv-{unused_pid}"] in cleaned_calls, cleaned_calls
 
   read_only = DefaultAgentBrain("pi", allow_desktop_actions=False)._build_command()
   assert read_only[read_only.index("--tools") + 1] == "read,grep,find,ls" and "--no-extensions" in read_only and "--no-mcp" in read_only
